@@ -1,5 +1,7 @@
 import * as path from "path";
 import * as fs from "fs";
+import * as os from "os";
+import { spawnSync } from "child_process";
 import {
   printInfo,
   printSuccess,
@@ -25,18 +27,31 @@ import {
   stopContainerIfLastSession,
   listContainersRaw,
   getStoppedContainerIds,
+  getAllCodeContainerNames,
+  getAllCodeContainerVolumes,
   removeContainersById,
+  getPublishedPort,
+  getContainerLabels,
+  isPortAvailable,
+  type AppPort,
   IMAGE_NAME,
   IMAGE_TAG,
 } from "./docker";
+import { removeOpenChamberHost, hasOpenChamberHost } from "./desktop-hosts";
+import { appPortsHash, desiredAppPorts } from "./compose-ports";
+import { resolveProfile, type Profile } from "./profiles";
+import { OPENCHAMBER_ENV_PATH } from "./paths";
+import { maskFingerprint } from "./masks";
+import { isYes } from "./utils";
 import { injectGitConfigIntoContainer } from "./mounts";
-import { runtimeDisplayName } from "./runtime";
+import { runtimeDisplayName, CLI_BIN } from "./runtime";
 import {
   loadSettings,
   saveSettings,
   copyConfigs,
   configsExist,
   installStatusline,
+  CONFIGS_DIR,
   type Settings,
 } from "./config";
 import { AGENTS, applyPermissions } from "./agents";
@@ -66,6 +81,15 @@ function selectedAgentNames(agentIds: string[]): string {
 }
 
 async function resolveBuildInputs(agentIds?: string[], memoryMB?: number, k8s?: boolean): Promise<{ agentIds: string[]; memoryMB: number; cpu: string; settings: Settings }> {
+  const existing = loadSettings();
+  if (isYes()) {
+    const resolvedAgents = agentIds ?? existing.agents;
+    const resolvedMemory = memoryMB ?? existing.memoryMB ?? 4096;
+    existing.memoryMB = resolvedMemory;
+    if (k8s) existing.k8s.memory = `${resolvedMemory / 1024}Gi`;
+    saveSettings(existing);
+    return { agentIds: resolvedAgents, memoryMB: resolvedMemory, cpu: existing.k8s.cpu, settings: existing };
+  }
   if (!agentIds) {
     printInfo("Select which agents to install in the container image:");
     agentIds = await promptAgentSelection(AGENTS);
@@ -139,6 +163,14 @@ export function pushK8sImage(overrides: K8sOverrides = {}): void {
 
 export async function init(isStartup: boolean = false): Promise<void> {
   const settings = loadSettings();
+
+  if (isYes()) {
+    settings.agents = settings.agents.length > 0 ? settings.agents : ["opencode"];
+    settings.yolo = true;
+    settings.completedInit = true;
+    saveSettings(settings);
+    return;
+  }
 
   // On startup, skip if already initialized
   if (isStartup && settings.completedInit) {
@@ -233,7 +265,129 @@ export async function init(isStartup: boolean = false): Promise<void> {
   saveSettings(settings);
 }
 
-export async function runContainer(projectPath: string): Promise<void> {
+export interface RunOptions {
+  profile?: string;
+  shell?: boolean;
+  connect?: boolean;
+  envFile?: string;
+}
+
+function resolveEnvFile(profile: Profile, settingsEnv: string, override?: string): string {
+  const raw = override || profile.openchamber.envFile || settingsEnv || OPENCHAMBER_ENV_PATH;
+  if (!raw) return "";
+  const expanded = raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw;
+  const resolved = path.resolve(expanded);
+  return fs.existsSync(resolved) ? resolved : "";
+}
+
+async function waitForHttp(port: number, timeoutMs = 90000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) });
+      if (response.ok) return true;
+    } catch {
+      // pas encore prêt
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  return false;
+}
+
+function connectLink(containerName: string, projectName: string, uiPort: number): string | null {
+  const result = spawnSync(CLI_BIN, [
+    "exec", "-u", "openchamber", "-e", "HOME=/home/openchamber",
+    containerName, "openchamber", "connect-url",
+    "--port", "3000",
+    "--server", `http://127.0.0.1:${uiPort}`,
+    "--name", projectName,
+    "--json",
+  ], { encoding: "utf8" });
+  if (result.status !== 0) return null;
+  try {
+    const parsed = JSON.parse(result.stdout.trim());
+    return typeof parsed.connectUrl === "string" ? parsed.connectUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+function openExternal(link: string): void {
+  const opener = process.platform === "darwin" ? "open" : "xdg-open";
+  const result = spawnSync(opener, [link], { stdio: "ignore", timeout: 15000 });
+  if (result.status !== 0) {
+    printWarning("Ouvre le lien d'appairage manuellement dans OpenChamber Desktop.");
+  }
+}
+
+function parseAppPorts(value: string | null): AppPort[] {
+  if (!value) return [];
+  return value.split(",").flatMap((item) => {
+    const [ports, protocolRaw] = item.split("/");
+    const [container, host] = ports.split(":").map(Number);
+    if (!Number.isInteger(container) || !Number.isInteger(host)) return [];
+    return [{ container, host, protocol: protocolRaw === "udp" ? "udp" as const : "tcp" as const }];
+  });
+}
+
+function getPorts(
+  containerName: string,
+  profile: Profile,
+  created?: { ui?: number; apps: AppPort[] },
+): { ui?: number; apps: AppPort[] } {
+  const label = (name: string): string | null => getContainerLabel(containerName, name);
+  const uiLabel = label("codecontainer.ui-port");
+  return {
+    ui: created?.ui ?? (uiLabel && /^\d+$/.test(uiLabel) ? Number(uiLabel) : null)
+      ?? getPublishedPort(containerName, profile.ports.ui) ?? undefined,
+    apps: created?.apps ?? parseAppPorts(label("codecontainer.app-ports")),
+  };
+}
+
+async function connectOpenChamber(
+  containerName: string,
+  projectName: string,
+  profile: Profile,
+  ports: { ui?: number; apps: AppPort[] },
+  options: RunOptions,
+): Promise<void> {
+  if (!ports.ui) {
+    printWarning("Le port OpenChamber n'est pas publié");
+    return;
+  }
+  printInfo(`OpenChamber: http://127.0.0.1:${ports.ui}${profile.openchamber.uiPassword ? "" : " (sans mot de passe)"}`);
+  for (const app of ports.apps) {
+    if (app.protocol === "udp") {
+      printInfo(`App ${app.container}/udp: 127.0.0.1:${app.host}`);
+    } else {
+      const scheme = app.container === 443 || app.container === 8443 ? "https" : "http";
+      printInfo(`App ${app.container}: ${scheme}://127.0.0.1:${app.host}`);
+    }
+  }
+  if (ports.apps.length === 0) {
+    printInfo("Aucun port d'app publié dans le compose du projet.");
+  }
+
+  if (hasOpenChamberHost(projectName, ports.ui)) {
+    printInfo("Instance déjà présente dans OpenChamber Desktop, pas de nouveau lien.");
+    return;
+  }
+  if (options.connect === false || !profile.openchamber.autoConnect) return;
+  if (!(await waitForHttp(ports.ui))) {
+    printWarning(`OpenChamber ne répond pas encore ; voir 'docker logs ${containerName}'`);
+    return;
+  }
+  const link = connectLink(containerName, projectName, ports.ui);
+  if (!link) {
+    printWarning("Impossible de générer le lien d'appairage OpenChamber");
+    return;
+  }
+  printInfo("Lien d'appairage OpenChamber :");
+  console.log(link);
+  openExternal(link);
+}
+
+export async function runContainer(projectPath: string, options: RunOptions = {}): Promise<void> {
   const containerName = generateContainerName(projectPath);
   const projectName = path.basename(projectPath);
 
@@ -264,36 +418,122 @@ export async function runContainer(projectPath: string): Promise<void> {
     projectConfig = await confirmProjectConfig(projectConfig, projectPath);
   }
 
-  // Check for config drift on existing containers
-  if (containerRunning(containerName) || containerExists(containerName)) {
-    const driftResult = await checkConfigDrift(containerName, projectPath);
-    if (driftResult === "recreate") {
-      printInfo("Recreating container with updated config...");
-      if (containerRunning(containerName)) {
-        stopContainer(containerName);
-      }
-      removeContainer(containerName);
-      // Fall through to create new container
-    } else {
-      // Attach to existing container
-      if (!containerRunning(containerName)) {
-        printInfo(`Starting existing container: ${containerName}`);
-        startContainer(containerName);
-        injectGitConfigIntoContainer(containerName);
-      } else {
-        printInfo(`Container '${containerName}' is already running`);
-        printInfo("Attaching to container...");
-      }
-      execInteractive(containerName, projectName);
-      stopContainerIfLastSession(containerName, projectName);
-      return;
+  const resolved = resolveProfile(
+    options.profile || projectConfig?.profile,
+    settings.defaultProfile,
+  );
+  const profile = resolved.profile;
+  profile.openchamber.envFile = resolveEnvFile(profile, settings.openchamberEnvFile, options.envFile);
+
+  if (profile.openchamber.hostConfig) {
+    const hostConfigFile = path.join(CONFIGS_DIR, ".opencode", "opencode.json");
+    if (!fs.existsSync(hostConfigFile)) {
+      printInfo("Copie de la config OpenCode locale...");
+      copyConfigs([...new Set([...settings.agents, "opencode"])]);
+    }
+    if (!fs.existsSync(hostConfigFile)) {
+      printError("Config OpenCode locale introuvable : ~/.config/opencode/opencode.json");
+      process.exit(1);
     }
   }
 
-  printInfo(`Creating new container: ${containerName}`);
+  const desiredPorts = profile.openchamber.enabled ? desiredAppPorts(profile, projectPath) : [];
+  const desiredPortsHash = appPortsHash(desiredPorts);
+
+  if (containerRunning(containerName) || containerExists(containerName)) {
+    const storedProfile = getContainerLabel(containerName, "codecontainer.profile");
+    const storedMaskHash = getContainerLabel(containerName, "codecontainer.mask-hash");
+    const storedPortsHash = getContainerLabel(containerName, "codecontainer.ports-hash");
+    const storedHostConfig = getContainerLabel(containerName, "codecontainer.host-config") === "1";
+    const profileDrift = Boolean(storedProfile && storedProfile !== resolved.name);
+    const maskDrift = profile.mount.mode === "mask"
+      && storedMaskHash !== maskFingerprint(projectPath, profile.mount.masks);
+    const portsDrift = profile.openchamber.enabled && storedPortsHash !== desiredPortsHash;
+    const hostConfigDrift = profile.openchamber.enabled && storedHostConfig !== profile.openchamber.hostConfig;
+    if (profileDrift || maskDrift || portsDrift || hostConfigDrift) {
+      printWarning(
+        hostConfigDrift
+          ? "Config OpenCode locale modifiée : recréation du conteneur."
+          : portsDrift
+            ? "Ports du docker-compose modifiés : recréation du conteneur."
+            : maskDrift
+              ? "Nouveaux fichiers à masquer : recréation du conteneur."
+              : `Profil différent (${storedProfile} -> ${resolved.name}) : recréation du conteneur.`,
+      );
+      if (containerRunning(containerName)) stopContainer(containerName);
+      removeContainer(containerName);
+    } else {
+      const driftResult = await checkConfigDrift(containerName, projectPath);
+      if (driftResult === "recreate") {
+        printInfo("Recreating container with updated config...");
+        if (containerRunning(containerName)) {
+          stopContainer(containerName);
+        }
+        removeContainer(containerName);
+      } else {
+        let recreateForPorts = false;
+        if (!containerRunning(containerName)) {
+          if (profile.openchamber.enabled) {
+            const existing = getPorts(containerName, profile);
+            const uiBusy = existing.ui ? !(await isPortAvailable(existing.ui)) : false;
+            const busyApps: number[] = [];
+            for (const app of existing.apps) {
+              if (!(await isPortAvailable(app.host))) busyApps.push(app.host);
+            }
+            if (uiBusy || busyApps.length > 0) {
+              const busy = [
+                ...(uiBusy && existing.ui ? [existing.ui] : []),
+                ...busyApps,
+              ];
+              printWarning(`Port(s) ${busy.join(", ")} déjà utilisés : recréation avec des ports dédiés.`);
+              removeContainer(containerName);
+              if (uiBusy && existing.ui) removeOpenChamberHost(projectName, existing.ui);
+              recreateForPorts = true;
+            }
+          }
+          if (!recreateForPorts) {
+            printInfo(`Starting existing container: ${containerName}`);
+            startContainer(containerName);
+            injectGitConfigIntoContainer(containerName);
+          }
+        } else {
+          printInfo(`Container '${containerName}' is already running`);
+        }
+        if (!recreateForPorts) {
+          if (!profile.openchamber.enabled) {
+            execInteractive(containerName, projectName);
+            stopContainerIfLastSession(containerName, projectName);
+            return;
+          }
+          if (options.shell) {
+            execInteractive(containerName, projectName);
+            return;
+          }
+          await connectOpenChamber(
+            containerName,
+            projectName,
+            profile,
+            getPorts(containerName, profile),
+            options,
+          );
+          return;
+        }
+      }
+    }
+  }
+
+  printInfo(`Creating new container: ${containerName} (profil ${resolved.name})`);
   printInfo(`Project: ${projectPath}`);
 
-  if (!(await createNewContainer(containerName, projectName, projectPath, projectConfig))) {
+  const created = await createNewContainer(
+    containerName,
+    projectName,
+    projectPath,
+    projectConfig,
+    profile,
+    resolved.name,
+  );
+  if (!created.ok) {
     printError("Failed to create container");
     process.exit(1);
   }
@@ -321,9 +561,32 @@ export async function runContainer(projectPath: string): Promise<void> {
     }
   }
 
-  execInteractive(containerName, projectName);
-  stopContainerIfLastSession(containerName, projectName);
-  printSuccess("Container session ended");
+  if (!profile.openchamber.enabled) {
+    execInteractive(containerName, projectName);
+    stopContainerIfLastSession(containerName, projectName);
+    printSuccess("Container session ended");
+    return;
+  }
+
+  if (options.shell) {
+    execInteractive(containerName, projectName);
+    return;
+  }
+
+  await connectOpenChamber(containerName, projectName, profile, created.ports, options);
+}
+
+export function shellContainer(projectPath: string): void {
+  const containerName = generateContainerName(projectPath);
+  if (!containerExists(containerName)) {
+    printError(`Container does not exist: ${containerName}`);
+    process.exit(1);
+  }
+  if (!containerRunning(containerName)) {
+    startContainer(containerName);
+    injectGitConfigIntoContainer(containerName);
+  }
+  execInteractive(containerName, path.basename(projectPath));
 }
 
 export async function runK8sContainer(projectPath: string, overrides: K8sOverrides = {}): Promise<void> {
@@ -424,8 +687,92 @@ async function checkConfigDrift(
   return recreate ? "recreate" : "continue";
 }
 
-export function stopContainerForProject(projectPath: string): void {
-  const containerName = generateContainerName(projectPath);
+export function findCodeContainers(nameOrPath: string): string[] {
+  const target = nameOrPath.trim();
+  if (!target) return [];
+  const exact = target.startsWith("container-") ? target : `container-${target}`;
+  const targetLower = target.toLowerCase();
+  return getAllCodeContainerNames().filter((container) => {
+    if (container === target || container === exact) return true;
+    if (container.toLowerCase().startsWith(`container-${targetLower}-`)) return true;
+    const project = getContainerLabels(container)["codecontainer.project"];
+    return Boolean(project && project.toLowerCase() === targetLower);
+  });
+}
+
+export function stopContainerByName(nameOrPath: string): boolean {
+  const containers = findCodeContainers(nameOrPath);
+  if (containers.length === 0) return false;
+
+  let stopped = 0;
+  for (const container of containers) {
+    if (!containerRunning(container)) {
+      printInfo(`${container} est déjà arrêté`);
+      continue;
+    }
+    printInfo(`Stopping ${container}...`);
+    stopContainer(container);
+    stopped += 1;
+  }
+  printSuccess(`${stopped} conteneur(s) arrêté(s) ; volumes et sessions conservés`);
+  return true;
+}
+
+export function removeContainerByName(nameOrPath: string): boolean {
+  const containers = findCodeContainers(nameOrPath);
+  if (containers.length === 0) return false;
+
+  for (const container of containers) {
+    const labels = getContainerLabels(container);
+    const project = labels["codecontainer.project"];
+    const port = labels["codecontainer.ui-port"];
+    if (containerRunning(container)) stopContainer(container);
+    printInfo(`Removing container: ${container}`);
+    removeContainer(container);
+    if (project) {
+      removeOpenChamberHost(project, port && /^\d+$/.test(port) ? Number(port) : undefined);
+    }
+    printSuccess(`Container removed: ${container}`);
+  }
+  return true;
+}
+
+export function shellContainerByName(nameOrPath: string): boolean {
+  const containers = findCodeContainers(nameOrPath);
+  if (containers.length === 0) return false;
+  if (containers.length > 1) {
+    printError(`Plusieurs conteneurs correspondent à '${nameOrPath}' :`);
+    for (const container of containers) printInfo(`  ${container}`);
+    printError("Utilise le nom complet du conteneur.");
+    return true;
+  }
+
+  const container = containers[0];
+  const labels = getContainerLabels(container);
+  const projectName = labels["codecontainer.project"] || path.basename(container);
+  if (!containerRunning(container)) {
+    startContainer(container);
+    injectGitConfigIntoContainer(container);
+  }
+  execInteractive(container, projectName);
+  return true;
+}
+
+export function stopAllContainers(): void {
+  const running = getAllCodeContainerNames().filter((name) => containerRunning(name));
+  if (running.length === 0) {
+    printInfo("No running Code containers");
+    return;
+  }
+
+  for (const name of running) {
+    printInfo(`Stopping ${name}...`);
+    stopContainer(name);
+  }
+  printSuccess(`${running.length} conteneur(s) arrêté(s) ; volumes et sessions OpenChamber/OpenCode conservés`);
+}
+
+export function stopContainerForProject(projectPath: string): void {  const containerName = generateContainerName(projectPath);
 
   if (!containerExists(containerName)) {
     printError(`Container does not exist: ${containerName}`);
@@ -443,20 +790,37 @@ export function stopContainerForProject(projectPath: string): void {
 
 export function removeContainerForProject(projectPath: string): void {
   const containerName = generateContainerName(projectPath);
+  const projectName = path.basename(projectPath);
+  let uiPort: number | undefined;
+  let removedContainer = false;
 
-  if (!containerExists(containerName)) {
-    printError(`Container does not exist: ${containerName}`);
+  if (containerExists(containerName)) {
+    const label = getContainerLabel(containerName, "codecontainer.ui-port");
+    uiPort = label && /^\d+$/.test(label)
+      ? Number(label)
+      : getPublishedPort(containerName, 3000) ?? undefined;
+
+    if (containerRunning(containerName)) {
+      printInfo(`Stopping container: ${containerName}`);
+      stopContainer(containerName);
+    }
+
+    printInfo(`Removing container: ${containerName}`);
+    removeContainer(containerName);
+    removedContainer = true;
+  } else {
+    printWarning(`Container does not exist: ${containerName}`);
+  }
+
+  const hostRemoved = removeOpenChamberHost(projectName, uiPort);
+
+  if (!removedContainer && !hostRemoved) {
+    printError(`Nothing to remove for ${projectName}`);
     process.exit(1);
   }
-
-  if (containerRunning(containerName)) {
-    printInfo(`Stopping container: ${containerName}`);
-    stopContainer(containerName);
+  if (removedContainer) {
+    printSuccess("Container removed");
   }
-
-  printInfo(`Removing container: ${containerName}`);
-  removeContainer(containerName);
-  printSuccess("Container removed");
 }
 
 export function listContainers(): void {
@@ -483,13 +847,53 @@ export function syncConfigs(): void {
   printSuccess("Config files synced successfully");
 }
 
-export function cleanContainers(): void {
+export async function cleanContainers(all: boolean = false): Promise<void> {
+  if (all) {
+    printWarning("Suppression de TOUS les conteneurs et volumes Code Container.");
+    if (!isYes() && !(await promptYesNo("Confirmer ? Cette action est irréversible."))) {
+      printInfo("Annulé.");
+      return;
+    }
+
+    const names = getAllCodeContainerNames();
+    for (const name of names) {
+      const labels = getContainerLabels(name);
+      const project = labels["codecontainer.project"];
+      if (project) {
+        const port = labels["codecontainer.ui-port"];
+        removeOpenChamberHost(project, port && /^\d+$/.test(port) ? Number(port) : undefined);
+      }
+      if (containerRunning(name)) stopContainer(name);
+      removeContainer(name);
+    }
+
+    const volumes = getAllCodeContainerVolumes();
+    if (volumes.length > 0) {
+      printInfo(`Suppression de ${volumes.length} volume(s)...`);
+      const result = spawnSync(CLI_BIN, ["volume", "rm", ...volumes], { stdio: "inherit" });
+      if (result.status !== 0) {
+        printWarning("Certains volumes n'ont pas pu être supprimés.");
+      }
+    }
+
+    printSuccess(`Cleanup complete (${names.length} conteneur(s), ${volumes.length} volume(s))`);
+    return;
+  }
+
   printInfo("Removing all stopped Code containers...");
   const containerIds = getStoppedContainerIds();
 
   if (containerIds.length === 0) {
     printInfo("No stopped Code containers to remove");
     return;
+  }
+
+  for (const id of containerIds) {
+    const labels = getContainerLabels(id);
+    const project = labels["codecontainer.project"];
+    if (!project) continue;
+    const port = labels["codecontainer.ui-port"];
+    removeOpenChamberHost(project, port && /^\d+$/.test(port) ? Number(port) : undefined);
   }
 
   removeContainersById(containerIds);

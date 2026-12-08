@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import * as fs from "fs";
 import { printError, printInfo, promptYesNo, resolveProjectPath } from "./utils";
 import {
   buildImage,
@@ -10,6 +11,10 @@ import {
   loginK8s,
   remoteK8s,
   stopContainerForProject,
+  stopAllContainers,
+  stopContainerByName,
+  removeContainerByName,
+  shellContainerByName,
   stopK8sContainerForProject,
   removeContainerForProject,
   listContainers,
@@ -18,6 +23,7 @@ import {
   syncConfigs,
   init,
   removeK8sContainerForProject,
+  shellContainer,
 } from "./commands";
 import { checkRuntime } from "./docker";
 import { loadSettings, saveSettings } from "./config";
@@ -55,6 +61,12 @@ async function ensureTosAccepted(): Promise<boolean> {
     return true;
   }
 
+  if (process.env.CODECONTAINER_YES === "1") {
+    settings.acceptedTos = true;
+    saveSettings(settings);
+    return true;
+  }
+
   console.log(TOS);
   const accepted = await promptYesNo("Do you accept these terms?");
   if (accepted) {
@@ -65,8 +77,16 @@ async function ensureTosAccepted(): Promise<boolean> {
   return false;
 }
 
-function usage(): void {
-  console.log(`
+function isExistingDirectory(value: string): boolean {
+  if (!value) return false;
+  try {
+    return fs.statSync(value).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function usage(): void {  console.log(`
 Usage: codecontainer [COMMAND] [PROJECT_PATH]
 
 Manage Code containers for isolated project environments.
@@ -74,45 +94,50 @@ Manage Code containers for isolated project environments.
 Commands:
     (none)         Start container for current directory (default)
     run            Start container for specified project path
+    shell          Open a shell in the project container
     build          Build the container image
     push           Push a previously built Kubernetes image to the registry
     login          Run Claude login flow inside a Kubernetes pod
     remote         Start Claude Remote Control inside a Kubernetes pod
     init           Select agents, copy config files, and configure permissions
     sync           Re-sync config files from host to container configs
-    stop           Stop the container for this project
+    stop           Stop the container for this project (--all: all running containers)
     remove         Remove the container for this project
     list           List all Code containers
-    clean          Remove all stopped Code containers
+    clean          Remove all stopped Code containers (--all: containers + volumes)
 
 Arguments:
-    PROJECT_PATH    Path to the project directory (defaults to current directory)
+    PROJECT_PATH    Path to the project directory, or a codecontainer name
+                    (stop/remove/shell: facegame, container-facegame-...)
 
 Flags:
-    --k8s                 Use the experimental Kubernetes backend
-    --namespace NAME      Override configured Kubernetes namespace
-    --context NAME        Override kubectl context
-    --registry REF        Override Kubernetes image registry
-    --workspace-size SIZE Override Kubernetes PVC size
-    --cpu VALUE           Override Kubernetes CPU request/limit
-    --memory VALUE        Override Kubernetes memory request/limit
-    --name VALUE          Session name for \`remote --k8s\`
+    --profile NAME        Container profile (full, no-env, plain, local; default local)
+    --shell                Attach an interactive shell after starting
+    --no-connect           Do not open the OpenChamber pairing link
+    --env-file PATH        Env file with OPENCODE_API_KEY for the sandbox
+    --yes                  Accept defaults and the ToS without prompting
+    --all                  stop: all running containers; clean: all containers + volumes
+    --k8s                  Use the experimental Kubernetes backend
+    --namespace NAME       Override configured Kubernetes namespace
+    --context NAME         Override kubectl context
+    --registry REF         Override Kubernetes image registry
+    --workspace-size SIZE  Override Kubernetes PVC size
+    --cpu VALUE            Override Kubernetes CPU request/limit
+    --memory VALUE         Override Kubernetes memory request/limit
+    --name VALUE           Session name for \`remote --k8s\`
 
 Examples:
-    codecontainer                           # Start container for current directory
-    codecontainer run /path/to/project      # Start container for specific project
-    codecontainer run --k8s                 # Start Kubernetes pod for current directory
-    codecontainer build                     # Build container image
-    codecontainer build --k8s               # Build Kubernetes image
-    codecontainer push --k8s                # Push Kubernetes image to registry
-    codecontainer login --k8s               # Log Claude into the Kubernetes pod
-    codecontainer remote --k8s              # Start Claude Remote Control in Kubernetes
-    codecontainer init                      # Configure agents and permissions
-    codecontainer sync                      # Re-sync config files from host
-    codecontainer stop                      # Stop container for current directory
-    codecontainer remove /path/to/project   # Remove container for specific project
-    codecontainer list                      # List all containers
-    codecontainer clean                     # Clean up stopped containers
+    codecontainer --profile full                     # OpenChamber sandbox + project mount
+    codecontainer --profile no-env                   # Same, .env/secrets masked
+    codecontainer --profile plain --shell            # Upstream agent shell, no OpenChamber
+    codecontainer shell                              # Shell into the project container
+    codecontainer build                              # Build the container image
+    codecontainer list                               # List all containers
+    codecontainer stop                               # Stop this project's container
+    codecontainer clean                              # Clean up stopped containers
+    codecontainer stop --all                         # Stop all containers, keep volumes/sessions
+    codecontainer clean --all                        # Remove all containers + volumes
+    codecontainer clean --all --yes                  # Same, without confirmation
 `);
   process.exit(0);
 }
@@ -121,9 +146,18 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   let command = "";
   let projectPath = "";
-  const options: K8sOverrides & { k8s?: boolean } = {};
+  const options: K8sOverrides & {
+    k8s?: boolean;
+    profile?: string;
+    shell?: boolean;
+    noConnect?: boolean;
+    envFile?: string;
+    yes?: boolean;
+    all?: boolean;
+  } = {};
   const validCommands = [
     "run",
+    "shell",
     "build",
     "push",
     "login",
@@ -171,6 +205,24 @@ async function main(): Promise<void> {
           case "--name":
             options.remoteName = args[++i];
             break;
+          case "--profile":
+            options.profile = args[++i];
+            break;
+          case "--shell":
+            options.shell = true;
+            break;
+          case "--no-connect":
+            options.noConnect = true;
+            break;
+          case "--env-file":
+            options.envFile = args[++i];
+            break;
+          case "--yes":
+            options.yes = true;
+            break;
+          case "--all":
+            options.all = true;
+            break;
           default:
             if (arg.startsWith("--")) {
               printError(`Unknown flag: ${arg}`);
@@ -212,6 +264,24 @@ async function main(): Promise<void> {
           case "--name":
             options.remoteName = args[++i];
             break;
+          case "--profile":
+            options.profile = args[++i];
+            break;
+          case "--shell":
+            options.shell = true;
+            break;
+          case "--no-connect":
+            options.noConnect = true;
+            break;
+          case "--env-file":
+            options.envFile = args[++i];
+            break;
+          case "--yes":
+            options.yes = true;
+            break;
+          case "--all":
+            options.all = true;
+            break;
           default:
             printError(`Unknown flag: ${arg}`);
             usage();
@@ -221,6 +291,10 @@ async function main(): Promise<void> {
       printError(`Unknown command: ${firstArg}`);
       usage();
     }
+  }
+
+  if (options.yes) {
+    process.env.CODECONTAINER_YES = "1";
   }
 
   if (!await ensureTosAccepted()) {
@@ -260,7 +334,7 @@ async function main(): Promise<void> {
         printError("The clean command currently supports only local containers.");
         process.exit(1);
       }
-      cleanContainers();
+      await cleanContainers(options.all === true);
       return;
     case "build":
       if (options.k8s) {
@@ -291,17 +365,32 @@ async function main(): Promise<void> {
       remoteK8s(resolvedPath, options);
       return;
     case "stop":
-      if (options.k8s) {
+      if (options.all) {
+        if (options.k8s) {
+          printError("stop --all supports only local containers.");
+          process.exit(1);
+        }
+        stopAllContainers();
+      } else if (options.k8s) {
         stopK8sContainerForProject(resolvedPath, options);
-      } else {
+      } else if (!(projectPath && !isExistingDirectory(projectPath) && stopContainerByName(projectPath))) {
         stopContainerForProject(resolvedPath);
       }
       return;
     case "remove":
       if (options.k8s) {
         removeK8sContainerForProject(resolvedPath, options);
-      } else {
+      } else if (!(projectPath && !isExistingDirectory(projectPath) && removeContainerByName(projectPath))) {
         removeContainerForProject(resolvedPath);
+      }
+      return;
+    case "shell":
+      if (options.k8s) {
+        printError("The shell command currently supports only local containers.");
+        process.exit(1);
+      }
+      if (!(projectPath && !isExistingDirectory(projectPath) && shellContainerByName(projectPath))) {
+        shellContainer(resolvedPath);
       }
       return;
     case "run":
@@ -309,7 +398,12 @@ async function main(): Promise<void> {
       if (options.k8s) {
         await runK8sContainer(resolvedPath, options);
       } else {
-        await runContainer(resolvedPath);
+        await runContainer(resolvedPath, {
+          profile: options.profile,
+          shell: options.shell,
+          connect: !options.noConnect,
+          envFile: options.envFile,
+        });
       }
       return;
   }

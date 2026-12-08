@@ -11,10 +11,12 @@ export { DOCKERFILE_PATH, EXTRA_PACKAGES_APT_PATH, MOUNTS_PATH, FLAGS_PATH } fro
 const SettingsSchema = z.object({
   completedInit: z.boolean().default(false),
   acceptedTos: z.boolean().default(false),
-  agents: z.array(z.enum(ALL_AGENT_IDS as [string, ...string[]])).default(ALL_AGENT_IDS),
+  agents: z.array(z.enum(ALL_AGENT_IDS as [string, ...string[]])).default(["opencode"]),
   yolo: z.boolean().default(false),
   statusline: z.boolean().default(false),
   memoryMB: z.number().optional(),
+  defaultProfile: z.string().default("local"),
+  openchamberEnvFile: z.string().default(""),
   acceptedProjectConfigs: z.record(z.string(), z.string()).default({}),
   k8s: z.object({
     namespace: z.string().default("codecontainer"),
@@ -40,10 +42,12 @@ export type Settings = z.infer<typeof SettingsSchema>;
 const DEFAULT_SETTINGS: Settings = {
   completedInit: false,
   acceptedTos: false,
-  agents: ALL_AGENT_IDS,
+  agents: ["opencode"],
   yolo: false,
   statusline: false,
   memoryMB: undefined,
+  defaultProfile: "local",
+  openchamberEnvFile: "",
   acceptedProjectConfigs: {},
   k8s: {
     namespace: "codecontainer",

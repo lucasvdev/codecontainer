@@ -1,22 +1,19 @@
-# Code Container
-# Generic Dockerfile for running coding tools in isolated project environments
+# Code Container + OpenChamber (sandbox OpenCode UI + Docker-in-Docker)
+# Generic Dockerfile for running coding tools in isolated project environments.
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
-# Prevent interactive prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
-
-# Set timezone to Warsaw, Poland
 ENV TZ=Europe/Warsaw
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
 # Install ca-certificates and add any custom CA certs from ~/.code-container/certs/
-RUN apt-get update && apt-get install -y ca-certificates
+RUN apt-get update && apt-get install -y ca-certificates gnupg
 COPY certs/ /usr/local/share/ca-certificates/custom/
 RUN update-ca-certificates
 
-# Install system dependencies and common build tools
-RUN apt-get install -y \
+# System dependencies, build tools, Docker-in-Docker and Chrome runtime deps.
+RUN apt-get install -y --no-install-recommends \
     build-essential \
     git \
     curl \
@@ -30,11 +27,32 @@ RUN apt-get install -y \
     tmux \
     zsh \
     jq \
-    bc
+    bc \
+    bash \
+    procps \
+    ripgrep \
+    openssh-client \
+    tini \
+    docker.io \
+    docker-compose-v2 \
+    iptables \
+    iproute2 \
+    fonts-liberation \
+  && rm -rf /var/lib/apt/lists/*
+
+# Chrome stable pour chrome-devtools-mcp (Ubuntu ne fournit plus Chromium hors snap).
+RUN install -d -m 0755 /etc/apt/keyrings \
+  && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
+    | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
+  && printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
+    > /etc/apt/sources.list.d/google-chrome.list \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends google-chrome-stable \
+  && rm -rf /var/lib/apt/lists/*
 
 # Install NVM (Node Version Manager) and Node.js
 ENV NVM_DIR=/root/.nvm
-ENV NODE_VERSION=22
+ENV NODE_VERSION=26
 RUN curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash \
     && . "$NVM_DIR/nvm.sh" \
     && nvm install ${NODE_VERSION} \
@@ -49,7 +67,6 @@ RUN apt-get update \
         python3-venv \
         python3-pip
 
-# Create python symlink pointing to python3
 RUN ln -sf /usr/bin/python3 /usr/bin/python
 
 # Agent installation flags (set via --build-arg)
@@ -59,28 +76,24 @@ ARG INSTALL_CODEX=1
 ARG INSTALL_GEMINI=1
 ARG INSTALL_BROWSER_TOOLS=1
 
-# Install Claude Code globally via official installer
 RUN if [ "$INSTALL_CLAUDE" = "1" ]; then \
       curl -fsSL https://claude.ai/install.sh | bash; \
     fi
 ENV PATH="/root/.local/bin:${PATH}"
 
-# Install Opencode
 RUN if [ "$INSTALL_OPENCODE" = "1" ]; then \
       npm install -g opencode-ai; \
     fi
 
-# Install OpenAI Codex CLI
 RUN if [ "$INSTALL_CODEX" = "1" ]; then \
       npm install -g @openai/codex; \
     fi
 
-# Install Gemini CLI
 RUN if [ "$INSTALL_GEMINI" = "1" ]; then \
       npm install -g @google/gemini-cli; \
     fi
 
-# Install browser automation tools for agent-driven E2E checks
+# Browser automation tools for agent-driven E2E checks (upstream codecontainer).
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN if [ "$INSTALL_BROWSER_TOOLS" = "1" ]; then \
       npm install -g @playwright/test agent-browser; \
@@ -98,6 +111,33 @@ RUN if [ "$INSTALL_BROWSER_TOOLS" = "1" ]; then \
       fi; \
       agent-browser install || true; \
     fi
+
+# OpenChamber + Chrome DevTools MCP dans le sandbox.
+ENV PUPPETEER_SKIP_DOWNLOAD=1
+RUN . "$NVM_DIR/nvm.sh" \
+  && npm install -g @openchamber/web@2.9.0 chrome-devtools-mcp@0.23.0 \
+  && ln -sf "$NVM_DIR/versions/node/$(nvm current)/bin/"* /usr/local/bin/ \
+  && npm cache clean --force
+
+# Utilisateur OpenChamber (UID hôte 1000) ; le conteneur reste root pour le shell agent.
+RUN userdel -r ubuntu 2>/dev/null || true
+RUN groupdel ubuntu 2>/dev/null || true
+RUN groupadd -f docker \
+  && useradd --create-home --uid 1000 --user-group --shell /bin/bash openchamber \
+  && usermod -aG docker openchamber \
+  && mkdir -p /home/openchamber/.config/openchamber /home/openchamber/.local \
+    /home/openchamber/.ssh /home/openchamber/.npm-global \
+    /home/openchamber/.cache /home/openchamber/.npm \
+  && chown -R openchamber:openchamber /home/openchamber \
+  && mkdir -p /root/.cache /root/.npm \
+  && chmod 755 /root
+
+COPY openchamber-entrypoint.sh /usr/local/bin/openchamber-sandbox-entrypoint
+RUN chmod +x /usr/local/bin/openchamber-sandbox-entrypoint
+
+ENV OPENCODE_CONFIG_DIR=/home/openchamber/.config/opencode \
+    OPENCHAMBER_HOST=0.0.0.0 \
+    HOME=/root
 
 # Set working directory to root home
 WORKDIR /root

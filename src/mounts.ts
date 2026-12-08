@@ -4,7 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import { CONFIGS_DIR, MOUNTS_PATH, APPLE_GIT_INJECT_PATH } from "./paths";
 import { ensureAppdataDir } from "./config";
-import { printInfo, printWarning, promptYesNo } from "./utils";
+import { printInfo, printWarning, promptYesNo, isYes } from "./utils";
 import { AGENTS, getSelectedAgents } from "./agents";
 import { CLI_BIN, isAppleContainer } from "./runtime";
 
@@ -174,6 +174,14 @@ function stripExtendedAttributes(filePath: string): void {
 }
 
 export async function ensureMountsFile(): Promise<void> {
+  if (isYes()) {
+    ensureAppdataDir();
+    if (!fs.existsSync(MOUNTS_PATH)) {
+      fs.writeFileSync(MOUNTS_PATH, "# Custom mount points (agent mounts are managed automatically)\n", { mode: 0o600 });
+    }
+    return;
+  }
+
   if (fs.existsSync(MOUNTS_PATH)) {
     migrateExistingMountsFile();
     return;

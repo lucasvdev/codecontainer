@@ -87,6 +87,8 @@ export function getSelectedAgents(agentIds: string[]): AgentDefinition[] {
 export function applyPermissions(selectedAgentIds: string[]): void {
   const agents = getSelectedAgents(selectedAgentIds);
   for (const agent of agents) {
+    // OpenCode : le profil `local` monte la conf de l'hôte ; ne pas l'écraser avec le yolo.
+    if (agent.id === "opencode") continue;
     const filePath = path.join(CONFIGS_DIR, agent.permissionConfig.filePath);
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {

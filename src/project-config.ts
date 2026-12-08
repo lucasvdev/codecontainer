@@ -10,6 +10,7 @@ const CONFIG_FILENAME = ".codecontainer.json";
 
 export const ProjectConfigSchema = z.object({
   name: z.string().optional(),
+  profile: z.string().optional(),
   forwardPorts: z.array(z.number().int().positive()).optional(),
   containerEnv: z.record(z.string(), z.string()).optional(),
   packages: z.array(z.string()).optional(),
@@ -125,6 +126,12 @@ export async function confirmProjectConfig(
   const accepted = settings.acceptedProjectConfigs ?? {};
 
   if (accepted[pathKey] === configHash) {
+    return config;
+  }
+
+  if (process.env.CODECONTAINER_YES === "1") {
+    settings.acceptedProjectConfigs = { ...accepted, [pathKey]: configHash };
+    saveSettings(settings);
     return config;
   }
 

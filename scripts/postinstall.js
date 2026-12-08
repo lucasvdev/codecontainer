@@ -11,6 +11,8 @@ const EXTRA_PACKAGES_APT_PATH = path.join(APPDATA_DIR, "extra_packages.apt");
 const FLAGS_PATH = path.join(APPDATA_DIR, "DOCKER_FLAGS.txt");
 const CERTS_DIR = path.join(APPDATA_DIR, "certs");
 const PACKAGED_DOCKERFILE = path.join(__dirname, "..", "Dockerfile");
+const PACKAGED_ENTRYPOINT = path.join(__dirname, "..", "openchamber-entrypoint.sh");
+const ENTRYPOINT_PATH = path.join(APPDATA_DIR, "openchamber-entrypoint.sh");
 
 if (!fs.existsSync(APPDATA_DIR)) {
   fs.mkdirSync(APPDATA_DIR, { recursive: true, mode: 0o700 });
@@ -22,6 +24,9 @@ if (!fs.existsSync(CONFIGS_DIR)) {
 
 // Always sync Dockerfile from package to pick up new features
 fs.copyFileSync(PACKAGED_DOCKERFILE, DOCKERFILE_PATH);
+if (fs.existsSync(PACKAGED_ENTRYPOINT)) {
+  fs.copyFileSync(PACKAGED_ENTRYPOINT, ENTRYPOINT_PATH);
+}
 
 if (!fs.existsSync(EXTRA_PACKAGES_APT_PATH)) {
   fs.writeFileSync(

@@ -4,12 +4,17 @@ import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
 import { printInfo, printError, printWarning } from "./utils";
-import { APPDATA_DIR, DOCKERFILE_PATH, EXTRA_PACKAGES_APT_PATH, APPLE_GIT_INJECT_PATH } from "./paths";
+import { APPDATA_DIR, DOCKERFILE_PATH, EXTRA_PACKAGES_APT_PATH, APPLE_GIT_INJECT_PATH, OPENCHAMBER_ENTRYPOINT_PATH, EMPTY_MASK_DIR, CONFIGS_DIR } from "./paths";
 import { loadSettings } from "./config";
 import { getAgentMounts, getCommonMounts, loadUserMounts } from "./mounts";
 import { loadFlags } from "./flags";
 import { CLI_BIN, isAppleContainer, isPodman, runtimeDisplayName } from "./runtime";
 import type { ProjectConfig } from "./project-config";
+import type { Profile } from "./profiles";
+import { findMaskedPaths, maskFingerprint } from "./masks";
+import { appPortsHash, desiredAppPorts } from "./compose-ports";
+import { isCodeContainerVolume } from "./volumes";
+import { getProjectPorts, reservedHostPorts, saveProjectPorts } from "./ports-state";
 
 export const IMAGE_NAME = "code-container";
 export const IMAGE_TAG = "latest";
@@ -81,6 +86,14 @@ export function ensureDockerfile(): void {
   } else if (!fs.existsSync(DOCKERFILE_PATH)) {
     throw new Error(
       `Dockerfile not found at ${DOCKERFILE_PATH} and no packaged Dockerfile available`
+    );
+  }
+  const packagedEntrypoint = path.resolve(__dirname, "..", "openchamber-entrypoint.sh");
+  if (fs.existsSync(packagedEntrypoint)) {
+    fs.copyFileSync(packagedEntrypoint, OPENCHAMBER_ENTRYPOINT_PATH);
+  } else if (!fs.existsSync(OPENCHAMBER_ENTRYPOINT_PATH)) {
+    throw new Error(
+      `OpenChamber entrypoint not found at ${OPENCHAMBER_ENTRYPOINT_PATH} and no packaged entrypoint available`
     );
   }
   ensureBuildAssets();
@@ -216,52 +229,111 @@ function isPortAvailable(port: number): Promise<boolean> {
   });
 }
 
-export async function findAvailablePort(preferred: number, range: number = 100): Promise<number | null> {
+export { isPortAvailable };
+
+export async function findAvailablePortExcluding(
+  preferred: number,
+  range: number = 100,
+  excluded: Set<number> = new Set(),
+): Promise<number | null> {
   for (let port = preferred; port < preferred + range; port++) {
+    if (excluded.has(port)) continue;
     if (await isPortAvailable(port)) return port;
   }
   return null;
+}
+
+export async function findAvailablePort(preferred: number, range: number = 100): Promise<number | null> {
+  return findAvailablePortExcluding(preferred, range);
+}
+
+export interface AppPort {
+  container: number;
+  host: number;
+  protocol: "tcp" | "udp";
+}
+
+export interface CreateResult {
+  ok: boolean;
+  ports: { ui?: number; apps: AppPort[] };
 }
 
 export async function createNewContainer(
   containerName: string,
   projectName: string,
   projectPath: string,
-  projectConfig?: ProjectConfig | null
-): Promise<boolean> {
+  projectConfig: ProjectConfig | null | undefined,
+  profile: Profile,
+  profileName: string,
+): Promise<CreateResult> {
   const mounts = getMounts(projectPath, projectName);
   const settings = loadSettings();
   const args = ["run", "-d", "--name", containerName];
+  const ports: CreateResult["ports"] = { apps: [] };
+  const mappedContainerPorts = new Set<string>();
+  const mappedHostPorts = new Set<number>();
+  const savedPorts = getProjectPorts(projectPath);
+  const reservedPorts = reservedHostPorts(projectPath);
 
   if (isAppleContainer()) {
     args.push("-m", `${settings.memoryMB || 4096}MB`);
   }
 
   args.push("-e", "TERM=xterm-256color");
+  args.push("-v", "codecontainer-cli-cache:/root/.cache");
+  args.push("-v", "codecontainer-cli-npm:/root/.npm");
 
-  // Port mapping: use forwardPorts from project config, or default to auto-find port 3000
+  const addPort = async (
+    containerPort: number,
+    protocol: "tcp" | "udp" = "tcp",
+    preferredHost?: number,
+  ): Promise<number | null> => {
+    const key = `${containerPort}/${protocol}`;
+    if (mappedContainerPorts.has(key)) return null;
+    const preferred = preferredHost && preferredHost > 0 ? preferredHost : containerPort;
+    const excluded = new Set([...reservedPorts, ...mappedHostPorts]);
+    const hostPort = await findAvailablePortExcluding(preferred, 100, excluded);
+    if (!hostPort) {
+      printWarning(`No available port found for container port ${containerPort}, skipping`);
+      return null;
+    }
+    mappedContainerPorts.add(key);
+    mappedHostPorts.add(hostPort);
+    const hostBind = profile.openchamber.enabled ? "127.0.0.1:" : "";
+    const suffix = protocol === "udp" ? "/udp" : "";
+    args.push("-p", `${hostBind}${hostPort}:${containerPort}${suffix}`);
+    if (hostPort !== preferred) {
+      printWarning(`Port ${preferred} indisponible, mappé sur ${hostPort}`);
+    }
+    return hostPort;
+  };
+
+  if (profile.openchamber.enabled) {
+    ports.ui = (await addPort(profile.ports.ui, "tcp", savedPorts?.ui)) ?? undefined;
+    for (const desired of desiredAppPorts(profile, projectPath)) {
+      const saved = savedPorts?.apps.find(
+        (entry) => entry.container === desired.port && entry.protocol === desired.protocol,
+      );
+      const host = await addPort(desired.port, desired.protocol, saved?.host);
+      if (host) {
+        ports.apps.push({ container: desired.port, host, protocol: desired.protocol });
+      }
+    }
+  }
+
   if (projectConfig?.forwardPorts && projectConfig.forwardPorts.length > 0) {
     for (const containerPort of projectConfig.forwardPorts) {
-      const hostPort = await findAvailablePort(containerPort);
-      if (hostPort) {
-        args.push("-p", `${hostPort}:${containerPort}`);
-        if (hostPort !== containerPort) {
-          printWarning(`Port ${containerPort} in use, mapping to host port ${hostPort}`);
-        }
-      } else {
-        printWarning(`No available port found for ${containerPort}, skipping`);
+      if (profile.openchamber.enabled && containerPort === profile.ports.ui) continue;
+      const saved = savedPorts?.apps.find(
+        (entry) => entry.container === containerPort && entry.protocol === "tcp",
+      );
+      const host = await addPort(containerPort, "tcp", saved?.host);
+      if (host && profile.openchamber.enabled) {
+        ports.apps.push({ container: containerPort, host, protocol: "tcp" });
       }
     }
-  } else {
-    const port = await findAvailablePort(3000);
-    if (port) {
-      args.push("-p", `${port}:3000`);
-      if (port !== 3000) {
-        printWarning(`Port 3000 in use, mapping container port 3000 to host port ${port}`);
-      }
-    } else {
-      printWarning("No available port found in range 3000-3099, skipping port mapping");
-    }
+  } else if (!profile.openchamber.enabled) {
+    await addPort(3000);
   }
 
   // Container environment variables from project config
@@ -289,6 +361,73 @@ export async function createNewContainer(
     }
   }
 
+  // Profil "no-env" : masquer les fichiers sensibles du projet monté.
+  if (profile.mount.mode === "mask") {
+    const masked = findMaskedPaths(projectPath, profile.mount.masks);
+    args.push("--label", `codecontainer.mask-hash=${maskFingerprint(projectPath, profile.mount.masks)}`);
+    if (masked.length > 0) {
+      fs.mkdirSync(EMPTY_MASK_DIR, { recursive: true, mode: 0o700 });
+      for (const entry of masked) {
+        const source = entry.isDir ? EMPTY_MASK_DIR : "/dev/null";
+        args.push("-v", `${source}:/root/${projectName}/${entry.rel}:ro`);
+      }
+    }
+  }
+
+  if (profile.openchamber.enabled) {
+    args.push("--env", `APP_DIR=/root/${projectName}`);
+    args.push("--env", `OPENCHAMBER_PERMISSION_MODE=${profile.openchamber.permissionMode}`);
+    args.push("--env", `OPENCODE_MODEL=${profile.openchamber.model}`);
+    args.push("--env", `OPENCHAMBER_CHROME=${profile.openchamber.chrome ? "1" : "0"}`);
+    args.push("--env", `OPENCHAMBER_DOCKER=${profile.openchamber.docker ? "1" : "0"}`);
+    args.push("--env", "COMPOSE_PROJECT_NAME=app");
+    if (profile.openchamber.uiPassword) {
+      args.push("--env", `OPENCHAMBER_UI_PASSWORD=${profile.openchamber.uiPassword}`);
+    } else {
+      args.push("--env", "OPENCHAMBER_ALLOW_UNAUTHENTICATED_LAN=1");
+    }
+    for (const [key, value] of Object.entries(profile.openchamber.env)) {
+      args.push("--env", `${key}=${value}`);
+    }
+    if (profile.openchamber.envFile && fs.existsSync(profile.openchamber.envFile) && !isAppleContainer()) {
+      args.push("--env-file", profile.openchamber.envFile);
+    }
+    if (profile.openchamber.docker) {
+      args.push("--privileged");
+      args.push("--shm-size", "1g");
+      args.push("-v", `${containerName}-docker:/var/lib/docker`);
+    } else if (profile.openchamber.chrome) {
+      args.push("--shm-size", "1g");
+    }
+    args.push("-v", `${containerName}-oc-config:/home/openchamber/.config`);
+    args.push("-v", `${containerName}-oc-data:/home/openchamber/.local`);
+    args.push("-v", `${containerName}-oc-ssh:/home/openchamber/.ssh`);
+    args.push("-v", "codecontainer-openchamber-cache:/home/openchamber/.cache");
+    args.push("-v", "codecontainer-openchamber-npm:/home/openchamber/.npm");
+    if (profile.openchamber.hostConfig) {
+      const hostConfigDir = path.join(CONFIGS_DIR, ".opencode");
+      if (fs.existsSync(path.join(hostConfigDir, "opencode.json"))) {
+        args.push("-v", `${hostConfigDir}:/home/openchamber/.config/opencode`);
+        args.push("--env", "OPENCHAMBER_HOST_CONFIG=1");
+      } else {
+        printWarning("Config OpenCode locale absente (~/.code-container/configs/.opencode/opencode.json). Lance `codecontainer sync`.");
+      }
+    }
+    args.push("--label", `codecontainer.profile=${profileName}`);
+    args.push("--label", `codecontainer.project=${projectName}`);
+    args.push("--label", `codecontainer.host-config=${profile.openchamber.hostConfig ? "1" : "0"}`);
+    args.push("--label", "codecontainer.openchamber=1");
+    if (ports.ui) args.push("--label", `codecontainer.ui-port=${ports.ui}`);
+    if (ports.apps.length > 0) {
+      const appLabel = ports.apps
+        .map((entry) => `${entry.container}:${entry.host}${entry.protocol === "udp" ? "/udp" : ""}`)
+        .join(",");
+      args.push("--label", `codecontainer.app-ports=${appLabel}`);
+    }
+    const desired = desiredAppPorts(profile, projectPath);
+    args.push("--label", `codecontainer.ports-hash=${appPortsHash(desired)}`);
+  }
+
   if (!isAppleContainer()) {
     const flags = loadFlags();
     args.push(...flags);
@@ -296,6 +435,9 @@ export async function createNewContainer(
     // Project-specific runArgs (Docker/Podman only)
     if (projectConfig?.runArgs) {
       args.push(...projectConfig.runArgs);
+    }
+    if (profile.runArgs.length > 0) {
+      args.push(...profile.runArgs);
     }
   } else if (projectConfig?.runArgs && projectConfig.runArgs.length > 0) {
     printWarning("runArgs are not supported on Apple Container, skipping");
@@ -308,10 +450,28 @@ export async function createNewContainer(
     args.push("--label", `codecontainer.config-hash=${configHash}`);
   }
 
-  args.push(`${IMAGE_NAME}:${IMAGE_TAG}`, "sleep", "infinity");
+  args.push(`${IMAGE_NAME}:${IMAGE_TAG}`);
+  if (profile.openchamber.enabled) {
+    args.push("/usr/local/bin/openchamber-sandbox-entrypoint");
+  } else {
+    args.push("sleep", "infinity");
+  }
 
   const result = spawnSync(CLI_BIN, args, { stdio: "inherit" });
-  return result.status === 0;
+  if (result.status === 0) {
+    saveProjectPorts(projectPath, { ui: ports.ui, apps: ports.apps });
+  }
+  return { ok: result.status === 0, ports };
+}
+
+export function getPublishedPort(containerName: string, containerPort: number): number | null {
+  const result = spawnSync(CLI_BIN, ["port", containerName, `${containerPort}/tcp`], {
+    encoding: "utf8",
+  });
+  if (result.status !== 0) return null;
+  const line = result.stdout.trim().split("\n").filter(Boolean).pop() ?? "";
+  const match = line.match(/:(\d+)\s*$/);
+  return match ? Number(match[1]) : null;
 }
 
 export function getContainerLabel(containerName: string, label: string): string | null {
@@ -323,6 +483,20 @@ export function getContainerLabel(containerName: string, label: string): string 
   const value = result.stdout?.toString().trim();
   if (!value || value === "<no value>") return null;
   return value;
+}
+
+export function getContainerLabels(containerName: string): Record<string, string> {
+  const result = spawnSync(CLI_BIN, [
+    "inspect", "--format", "{{json .Config.Labels}}", containerName
+  ], { encoding: "utf8" });
+
+  if (result.status !== 0) return {};
+  try {
+    const parsed = JSON.parse(result.stdout.trim());
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 export function execInContainer(containerName: string, command: string[]): boolean {
@@ -440,8 +614,7 @@ export function listContainersRaw(): void {
   }
 }
 
-export function getStoppedContainerIds(): string[] {
-  if (isAppleContainer()) {
+export function getStoppedContainerIds(): string[] {  if (isAppleContainer()) {
     const result = spawnSync(CLI_BIN, ["list", "--format", "json"], {
       encoding: "utf8",
     });
@@ -482,6 +655,33 @@ export function getStoppedContainerIds(): string[] {
   if (!containerIds) return [];
 
   return containerIds.split("\n");
+}
+
+
+export function getAllCodeContainerNames(): string[] {
+  const result = spawnSync(
+    CLI_BIN,
+    ["ps", "-a", "--filter", `name=${CONTAINER_PREFIX}-`, "--format", "{{.Names}}"],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) return [];
+  return result.stdout
+    .split("\n")
+    .map((name) => name.trim())
+    .filter((name) => name.startsWith(`${CONTAINER_PREFIX}-`));
+}
+
+export function getAllCodeContainerVolumes(): string[] {
+  const result = spawnSync(
+    CLI_BIN,
+    ["volume", "ls", "--format", "{{.Name}}"],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) return [];
+  return result.stdout
+    .split("\n")
+    .map((name) => name.trim())
+    .filter(isCodeContainerVolume);
 }
 
 

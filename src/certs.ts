@@ -119,6 +119,10 @@ export function getSystemCerts(): SystemCert[] {
 export async function selectAndExportCerts(): Promise<void> {
   ensureCertsDir();
 
+  if (process.env.CODECONTAINER_YES === "1") {
+    return;
+  }
+
   const certs = getSystemCerts();
   if (certs.length === 0) {
     if (process.platform === "linux") {

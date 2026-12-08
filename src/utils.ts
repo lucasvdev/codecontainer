@@ -17,6 +17,11 @@ export function printError(message: string): void {
   console.error(`\x1b[31m[ERROR]\x1b[0m ${message}`);
 }
 
+/** --yes : accepter les prompts avec les valeurs par défaut. */
+export function isYes(): boolean {
+  return process.env.CODECONTAINER_YES === "1";
+}
+
 export function resolveProjectPath(projectPath: string | undefined): string {
   if (!projectPath) {
     return process.cwd();

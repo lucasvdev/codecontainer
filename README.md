@@ -14,6 +14,146 @@ The container image also includes browser automation tooling for agent-driven UI
 
 Supports **Docker**, **Podman** (Linux), and **Apple Container** (macOS 26+) with automatic runtime detection.
 
+## Fork: OpenChamber sandbox (Docker-in-Docker + profiles)
+
+This fork adds a per-project **OpenChamber** instance inside the sandbox, with an internal
+Docker daemon so the project's Compose stack runs in the container. It also adds container
+profiles and automatic pairing with the OpenChamber desktop.
+
+```bash
+# Depuis un projet, profil local par défaut (conf OpenCode de l'hôte)
+cd ~/projets/mon-projet
+codecontainer
+
+# Conf OpenChamber générée, sans la conf OpenCode de l'hôte
+codecontainer --profile full
+
+# Sandbox sans .env ni secrets
+codecontainer --profile no-env
+
+# Comportement amont : shell agent, sans OpenChamber ni DinD
+codecontainer --profile plain --shell
+
+# Shell dans un conteneur déjà lancé
+codecontainer shell
+```
+
+Chaque profil peut définir :
+- `mount.mode` : `full` (tout le projet) ou `mask` (monte tout sauf `mount.masks`).
+- `openchamber` : `enabled`, `permissionMode` (`auto`, `safety`, `ask`), `model`,
+  `docker` (DinD), `chrome` (chrome-devtools-mcp), `autoConnect`, `envFile`, `env`,
+  `hostConfig` (monte la conf OpenCode de l'hôte).
+- `ports` : port interne de l'UI (3000) et repli HTTP/HTTPS (8080/8443) sans compose.
+- `runArgs` : flags Docker additionnels.
+
+Les ports de l'app sont lus dans le `docker-compose.yml` du projet (ports **publiés**, côté
+gauche, de tous les services) et exposés sur l'hôte ; le port 3000 reste réservé à
+OpenChamber. `expose`, les plages et les ports dynamiques sont ignorés. Si le compose change,
+le conteneur est recréé automatiquement.
+
+Les profils intégrés sont `local` (**défaut**), `full`, `no-env` et `plain` :
+- `local` monte `~/.code-container/configs/.opencode` (copie de `~/.config/opencode`, faite par
+  `codecontainer sync`) dans OpenChamber.
+- `full` garde la conf OpenChamber générée (modèle, permissions, MCP chrome uniquement).
+
+Après un `codecontainer sync`, relancer le conteneur (`stop` puis `codecontainer`) pour
+remonter la copie. Ajoute les tiens dans `~/.code-container/profiles.json` (`extends` pour
+hériter d'un profil) :
+
+```json
+{
+  "paranoid": {
+    "extends": "no-env",
+    "openchamber": { "permissionMode": "ask" },
+    "runArgs": ["--cpus=2"]
+  }
+}
+```
+
+Le sandbox démarre OpenChamber sans mot de passe, publié sur `127.0.0.1` uniquement. Après le
+démarrage, `codecontainer` génère un lien d'appairage et l'ouvre avec `xdg-open` (ou `open` sur
+macOS) : l'instance est ajoutée automatiquement à l'OpenChamber Desktop. `--no-connect` coupe
+l'ouverture automatique.
+
+`codecontainer remove` supprime aussi l'hôte distant correspondant dans OpenChamber Desktop
+(label du projet + URL locale) ; `codecontainer stop` le laisse en place. Le fichier de
+réglages est sauvegardé en `settings.json.codecontainer.bak` avant modification.
+
+### Caches
+
+- **Plugins / npm OpenChamber et OpenCode CLI** : volumes globaux
+  `codecontainer-openchamber-cache`, `codecontainer-openchamber-npm`,
+  `codecontainer-cli-cache`, `codecontainer-cli-npm`, partagés entre projets. Ils survivent
+  aux `stop`/`remove`/recreations et ne sont pas supprimés par `clean --all`.
+- **Images Docker des apps + cache de build** : volume par projet
+  `container-<projet>-<hash>-docker` monté sur `/var/lib/docker`. Il survit aux
+  `stop`/`remove`/recreations ; `docker compose up` ne reconstruit pas une image existante.
+  `clean --all` supprime ce volume : l'app sera reconstruite au prochain lancement.
+- **Image codecontainer** `code-container:latest` : construite une fois par
+  `codecontainer build` ; `codecontainer` ne la reconstruit pas si elle existe.
+- **Données OpenChamber / sessions** : volume `-oc-data` par projet ; conservé par
+  `stop`/`remove`/recreations.
+
+Pour vider aussi les caches globaux :
+```bash
+docker volume rm codecontainer-openchamber-cache codecontainer-openchamber-npm \
+  codecontainer-cli-cache codecontainer-cli-npm
+```
+
+Pour tout supprimer d'un coup (tous les conteneurs `container-*`, leurs volumes
+`container-*-{docker,oc-config,oc-data,oc-ssh}` et leurs hôtes desktop) :
+
+```bash
+codecontainer clean --all          # demande confirmation
+codecontainer clean --all --yes    # sans confirmation
+```
+
+L'image `code-container:latest` et `~/.code-container` (clé, profils) sont conservés.
+`codecontainer clean` sans `--all` ne supprime que les conteneurs arrêtés, sans volumes.
+
+Pour tout **arrêter** sans rien supprimer (volumes, sessions OpenChamber/OpenCode et hôtes
+desktop conservés) :
+
+```bash
+codecontainer stop --all
+```
+
+Chaque projet redémarre ensuite avec `codecontainer` depuis son dossier.
+
+`stop`, `remove` et `shell` acceptent aussi un **nom** au lieu d'un chemin, depuis
+n'importe quel dossier :
+
+```bash
+codecontainer stop facegame
+codecontainer remove facegame
+codecontainer shell facegame
+```
+
+Le nom est résolu via le label `codecontainer.project` ou le préfixe
+`container-<nom>-<hash>` ; le nom complet du conteneur fonctionne aussi.
+
+Si l'hôte est déjà présent dans les serveurs du desktop (même label, URL locale et port),
+`codecontainer` ne réaffiche pas le lien d'appairage et ne relance pas `xdg-open`.
+
+La clé OpenCode Go est lue depuis un fichier d'environnement, jamais affichée :
+
+```bash
+printf 'OPENCODE_API_KEY=...\n' > ~/.code-container/openchamber.env
+chmod 600 ~/.code-container/openchamber.env
+```
+
+`--env-file PATH` surcharge ce chemin. Le fichier est passé à `docker run --env-file`.
+
+Profil `no-env` : les fichiers `.env*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`,
+`.git-credentials`, `deploy/secrets` et `deploy/tls` sont masqués par des montages (fichier
+vide ou répertoire vide), le reste du projet reste monté.
+
+DinD impose `--privileged` au conteneur du sandbox. Pas de socket Docker de l'hôte, mais le
+noyau est partagé : ne pas y exposer de secrets inutiles.
+
+**Remarque** : `codecontainer build` construit l'image (Ubuntu + agents + OpenChamber +
+Docker + Chrome). Le premier build prend plusieurs minutes.
+
 ## Why This Exists
 
 Running AI coding agents directly on your host machine gets risky quickly:
@@ -233,6 +373,7 @@ All fields are optional. Per-project config merges additively with global settin
 | Field | Description |
 |-------|-------------|
 | `name` | Display name and container hostname |
+| `profile` | Profile name (`full`, `no-env`, `plain`, or custom) |
 | `forwardPorts` | Ports to map from container to host (replaces default port 3000) |
 | `containerEnv` | Environment variables set inside the container |
 | `packages` | Apt packages installed at runtime on first container creation |
