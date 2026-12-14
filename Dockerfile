@@ -115,7 +115,7 @@ RUN if [ "$INSTALL_BROWSER_TOOLS" = "1" ]; then \
 # OpenChamber + Chrome DevTools MCP dans le sandbox.
 ENV PUPPETEER_SKIP_DOWNLOAD=1
 RUN . "$NVM_DIR/nvm.sh" \
-  && npm install -g @openchamber/web@2.9.0 chrome-devtools-mcp@0.23.0 \
+  && npm install -g @openchamber/web@2.10.0 chrome-devtools-mcp@0.23.0 \
   && ln -sf "$NVM_DIR/versions/node/$(nvm current)/bin/"* /usr/local/bin/ \
   && npm cache clean --force
 
